@@ -15,27 +15,26 @@ static FP_JUST_EXITED: AtomicBool = AtomicBool::new(false);
 static FP_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FP_LAST_DIAG: AtomicU64 = AtomicU64::new(0);
 static FP_LOGGED_MODES: AtomicU32 = AtomicU32::new(0);
-/// Cached pointer to the title's `camFirstPersonPositionBehaviorMetadata` instance
-/// (`behavior + 0x48` when `mode == 0`). In RAGE titles, camera behavior metadata
-/// resides in the static `camMetadataStore` PSO pool loaded at startup and remains
-/// valid and immutable for the entire process lifetime; `install()` resets this to `0`
-/// and `FALLBACK_HEAD_META` is used until a live `mode == 0` metadata pointer is seen.
-static FP_HEAD_META_PTR: AtomicUsize = AtomicUsize::new(0);
-
 #[repr(C, align(16))]
-struct FallbackHeadMeta([u8; 0xc0]);
+#[derive(Clone, Copy)]
+struct HeadMeta([u8; 0xc0]);
 
-const fn make_fallback_head_meta() -> FallbackHeadMeta {
+const fn make_fallback_head_meta() -> HeadMeta {
     let mut buf = [0u8; 0xc0];
     let bone = 0x796eu32.to_le_bytes(); // RAGE SKEL_Head
     buf[0x20] = bone[0];
     buf[0x21] = bone[1];
     buf[0x22] = bone[2];
     buf[0x23] = bone[3];
-    FallbackHeadMeta(buf)
+    HeadMeta(buf)
 }
 
-static FALLBACK_HEAD_META: FallbackHeadMeta = make_fallback_head_meta();
+static FALLBACK_HEAD_META: HeadMeta = make_fallback_head_meta();
+
+/// Rust-owned copy of the `0xc0`-byte `camFirstPersonPositionBehaviorMetadata` POD struct
+/// captured by value during a live `mode == 0` call. No raw pointer into game-allocated
+/// behavior or metadata memory is retained across calls.
+static CACHED_HEAD_META: std::sync::OnceLock<HeadMeta> = std::sync::OnceLock::new();
 
 static ADDR_COND_ATTR_ID: AtomicUsize = AtomicUsize::new(0);
 static ADDR_TEXT_LOOKUP_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -442,11 +441,8 @@ unsafe extern "system" fn fp_veh_attach_pos(
     };
 
     if mode == 0 && !meta.is_null() {
-        // SAFETY: `meta + 0x20` is `bone_tag`.
-        let bone_tag = unsafe { meta.add(0x20).cast::<u32>().read() };
-        if bone_tag != 0 {
-            FP_HEAD_META_PTR.store(meta as usize, Ordering::Release);
-        }
+        // SAFETY: `meta` is read from the live `behavior` for this call only and copied by value.
+        unsafe { cache_head_meta_from_live_call(meta) };
     }
 
     let redirect_veh_to_head = should_redirect_veh_to_head(
@@ -463,17 +459,14 @@ unsafe extern "system" fn fp_veh_attach_pos(
         let head_fn_addr = ADDR_FP_HEAD_POS.load(Ordering::Acquire);
         let pitch_fn_addr = ADDR_FP_PITCH_OFFSET.load(Ordering::Acquire);
         if head_fn_addr != 0 && pitch_fn_addr != 0 {
-            let cached_meta = FP_HEAD_META_PTR.load(Ordering::Acquire);
-            let head_meta_ptr = if cached_meta != 0 {
-                cached_meta as *const u8
-            } else {
-                std::ptr::addr_of!(FALLBACK_HEAD_META).cast::<u8>()
-            };
+            let (head_meta, used_cached_meta) = active_head_meta();
+            let head_meta_ptr = std::ptr::addr_of!(*head_meta).cast::<u8>();
             let mut fake_beh = [0usize; 12];
             fake_beh[0x48 / std::mem::size_of::<usize>()] = head_meta_ptr as usize;
             let mut head_pos = [0.0f32; 4];
             let mut head_off = [0.0f32; 4];
-            // SAFETY: `head_fn` (`FUN_14427e850`) transforms the driver's head bone into `veh`-local space.
+            // SAFETY: `head_fn` (`FUN_14427e850`) transforms the driver's head bone into `veh`-local space,
+            // reading only from `'static` Rust-owned `head_meta`.
             unsafe {
                 let head_fn: HeadPosFn = std::mem::transmute(head_fn_addr);
                 head_fn(fake_beh.as_mut_ptr().cast(), &mut head_pos, ped, veh, &mut head_off);
@@ -484,7 +477,7 @@ unsafe extern "system" fn fp_veh_attach_pos(
                 && (head_pos[0] != 0.0 || head_pos[1] != 0.0 || head_pos[2] != 0.0);
             if valid {
                 // SAFETY: `out_pos` and `offset` were verified non-null by `should_redirect_veh_to_head`;
-                // `pitch_fn` (`FUN_14427f050`) therefore never receives a null output pointer.
+                // `head_meta_ptr` points to `'static` Rust-owned `HeadMeta`.
                 unsafe {
                     let head_meta_off = head_meta_ptr.add(0x40).cast::<[f32; 4]>().read();
                     out_pos.write(head_pos);
@@ -497,7 +490,7 @@ unsafe extern "system" fn fp_veh_attach_pos(
                         let head_bone = head_meta_ptr.add(0x20).cast::<u32>().read();
                         tracing::info!(
                             mode,
-                            used_cached_meta = cached_meta != 0,
+                            used_cached_meta,
                             head_bone = format_args!("0x{head_bone:08x}"),
                             head_pos = ?head_pos,
                             "first_person: redirected vehicle attach to driver head bone"
@@ -541,7 +534,6 @@ pub fn install(blake3_hex: &str, base: usize) {
     FP_WAS_ACTIVE.store(false, Ordering::Release);
     FP_LAST_DIAG.store(0, Ordering::Release);
     FP_LOGGED_MODES.store(0, Ordering::Release);
-    FP_HEAD_META_PTR.store(0, Ordering::Release);
 
     // SAFETY: The table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet; each helper checks the target bytes before patching.
@@ -628,14 +620,80 @@ fn should_redirect_veh_to_head(
         && distinct_entities
 }
 
+/// Copies the `0xc0`-byte metadata struct by value during a live `mode == 0` call so no raw
+/// pointer into title-owned memory is retained after the call returns.
+///
+/// # Safety
+/// `meta` must be valid for reads of `size_of::<HeadMeta>()` (`0xc0`) bytes for the duration
+/// of the current call.
+unsafe fn cache_head_meta_from_live_call(meta: *const u8) {
+    if meta.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `meta` points to a live `0xc0`-byte metadata block for this call.
+    let bone_tag = unsafe { meta.add(0x20).cast::<u32>().read_unaligned() };
+    if bone_tag != 0 {
+        let _ = CACHED_HEAD_META.get_or_init(|| {
+            // SAFETY: Copies the POD metadata bytes by value before the live call unwinds.
+            unsafe { meta.cast::<HeadMeta>().read_unaligned() }
+        });
+    }
+}
+
+fn active_head_meta() -> (&'static HeadMeta, bool) {
+    match CACHED_HEAD_META.get() {
+        Some(cached) => (cached, true),
+        None => (&FALLBACK_HEAD_META, false),
+    }
+}
+
 #[cfg(test)]
 mod veh_attach_tests {
-    use super::should_redirect_veh_to_head;
+    use super::{active_head_meta, cache_head_meta_from_live_call, should_redirect_veh_to_head};
 
     #[test]
     fn falls_back_to_original_attach_when_offset_is_null() {
         assert!(!should_redirect_veh_to_head(1, true, true, false, true, true, true));
         assert!(!should_redirect_veh_to_head(2, true, false, true, true, true, true));
         assert!(should_redirect_veh_to_head(1, true, true, true, true, true, true));
+    }
+
+    #[test]
+    fn survives_repeated_behavior_create_destroy_reattach_cycles() {
+        let expected_bone: u32 = 0x796e;
+        let expected_offset: [f32; 4] = [0.02, 0.14, 0.67, 0.0];
+
+        // Cycle 1: allocate temporary heap behavior + metadata, capture by value, then destroy both.
+        {
+            let mut live_meta = Box::new([0u8; 0xc0]);
+            live_meta[0x20..0x24].copy_from_slice(&expected_bone.to_le_bytes());
+            for (idx, val) in expected_offset.iter().enumerate() {
+                let start = 0x40 + idx * 4;
+                live_meta[start..start + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            let mut live_behavior = vec![0usize; 12];
+            live_behavior[0x48 / std::mem::size_of::<usize>()] = live_meta.as_ptr() as usize;
+
+            // SAFETY: `live_meta` is valid for `0xc0` bytes during this call.
+            unsafe { cache_head_meta_from_live_call(live_meta.as_ptr()) };
+            drop(live_behavior);
+            drop(live_meta);
+        }
+
+        // Cycles 2..=5: destroy and recreate transient behaviors, then reattach using `'static` copy.
+        for _ in 0..4 {
+            let transient_meta = Box::new([0xFFu8; 0xc0]);
+            let (resolved, used_cached) = active_head_meta();
+            assert!(used_cached);
+            let ptr = std::ptr::addr_of!(*resolved).cast::<u8>();
+            // SAFETY: `resolved` is `'static` Rust-owned `HeadMeta`.
+            unsafe {
+                let bone = ptr.add(0x20).cast::<u32>().read();
+                let off = ptr.add(0x40).cast::<[f32; 4]>().read();
+                assert_eq!(bone, expected_bone);
+                assert_eq!(off, expected_offset);
+            }
+            drop(transient_meta);
+        }
     }
 }
