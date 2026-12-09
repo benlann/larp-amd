@@ -696,4 +696,53 @@ mod veh_attach_tests {
             drop(transient_meta);
         }
     }
+
+    #[test]
+    fn text_table_is_strictly_ascending_with_unique_hashes() {
+        use super::TEXT_TABLE;
+        assert!(!TEXT_TABLE.is_empty(), "TEXT_TABLE must not be empty");
+        for pair in TEXT_TABLE.windows(2) {
+            assert!(
+                pair[0].hash < pair[1].hash,
+                "TEXT_TABLE is not strictly ascending at 0x{:08x} >= 0x{:08x}",
+                pair[0].hash,
+                pair[1].hash,
+            );
+        }
+    }
+
+    #[test]
+    fn fake_text_entry_vtable_returns_expected_static_text() {
+        use super::{FakeTextEntryVtable, TEXT_TABLE};
+        use std::ffi::c_char;
+        let target_hash = 0x01f0_6877;
+        let expected = "First Person Vehicle Field of View";
+        let idx = TEXT_TABLE
+            .binary_search_by_key(&target_hash, |e| e.hash)
+            .expect("target hash must exist in TEXT_TABLE");
+        let entry_ptr = std::ptr::addr_of!(TEXT_TABLE[idx].entry);
+
+        // SAFETY: `entry_ptr` points to a `'static` `FakeTextEntry` whose first field
+        // is a pointer/reference to `FAKE_VTABLE` and whose `get_text` slot writes a
+        // `'static` NUL-terminated C string pointer into `out_buf + 0x18`.
+        unsafe {
+            let vtable = *entry_ptr.cast::<*const FakeTextEntryVtable>();
+            let mut out_buf = [0u8; 32];
+            let ok = ((*vtable).get_text)(entry_ptr, 0, out_buf.as_mut_ptr());
+            assert_eq!(ok, 1);
+
+            let text_ptr = out_buf.as_ptr().add(0x18).cast::<*const c_char>().read();
+            assert!(!text_ptr.is_null());
+            let actual = std::ffi::CStr::from_ptr(text_ptr)
+                .to_str()
+                .expect("fallback text must be valid UTF-8");
+            assert_eq!(actual, expected);
+
+            assert_eq!(((*vtable).get_flag_10)(entry_ptr), 0);
+            assert_eq!(((*vtable).get_flag_18)(entry_ptr), 0);
+            assert_eq!(((*vtable).get_flag_20)(entry_ptr), 0);
+            assert_eq!(((*vtable).get_flag_28)(entry_ptr), 0);
+            ((*vtable).dtor)(entry_ptr);
+        }
+    }
 }
