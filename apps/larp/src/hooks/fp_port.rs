@@ -15,6 +15,11 @@ static FP_JUST_EXITED: AtomicBool = AtomicBool::new(false);
 static FP_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FP_LAST_DIAG: AtomicU64 = AtomicU64::new(0);
 static FP_LOGGED_MODES: AtomicU32 = AtomicU32::new(0);
+/// Cached pointer to the title's `camFirstPersonPositionBehaviorMetadata` instance
+/// (`behavior + 0x48` when `mode == 0`). In RAGE titles, camera behavior metadata
+/// resides in the static `camMetadataStore` PSO pool loaded at startup and remains
+/// valid and immutable for the entire process lifetime; `install()` resets this to `0`
+/// and `FALLBACK_HEAD_META` is used until a live `mode == 0` metadata pointer is seen.
 static FP_HEAD_META_PTR: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C, align(16))]
@@ -444,12 +449,15 @@ unsafe extern "system" fn fp_veh_attach_pos(
         }
     }
 
-    let redirect_veh_to_head = matches!(mode, 1..=3)
-        && larp_hle::firstperson::on()
-        && !out_pos.is_null()
-        && !ped.is_null()
-        && !veh.is_null()
-        && ped != veh;
+    let redirect_veh_to_head = should_redirect_veh_to_head(
+        mode,
+        larp_hle::firstperson::on(),
+        !out_pos.is_null(),
+        !offset.is_null(),
+        !ped.is_null(),
+        !veh.is_null(),
+        ped != veh,
+    );
 
     if redirect_veh_to_head {
         let head_fn_addr = ADDR_FP_HEAD_POS.load(Ordering::Acquire);
@@ -475,13 +483,12 @@ unsafe extern "system" fn fp_veh_attach_pos(
                 && head_pos[2].is_finite()
                 && (head_pos[0] != 0.0 || head_pos[1] != 0.0 || head_pos[2] != 0.0);
             if valid {
-                // SAFETY: writes vehicle-local eye coordinates, head eye offset, and pitch curve.
+                // SAFETY: `out_pos` and `offset` were verified non-null by `should_redirect_veh_to_head`;
+                // `pitch_fn` (`FUN_14427f050`) therefore never receives a null output pointer.
                 unsafe {
                     let head_meta_off = head_meta_ptr.add(0x40).cast::<[f32; 4]>().read();
                     out_pos.write(head_pos);
-                    if !offset.is_null() {
-                        offset.write(head_meta_off);
-                    }
+                    offset.write(head_meta_off);
                     let pitch_fn: PitchCurveFn = std::mem::transmute(pitch_fn_addr);
                     pitch_fn(behavior, offset);
 
@@ -601,5 +608,34 @@ pub fn install(blake3_hex: &str, base: usize) {
         Err(e) => tracing::warn!(
             "hook: native first-person hooks not placed: {e}; the first-person option does nothing"
         ),
+    }
+}
+fn should_redirect_veh_to_head(
+    mode: u32,
+    fp_on: bool,
+    out_pos_valid: bool,
+    offset_valid: bool,
+    ped_valid: bool,
+    veh_valid: bool,
+    distinct_entities: bool,
+) -> bool {
+    matches!(mode, 1..=3)
+        && fp_on
+        && out_pos_valid
+        && offset_valid
+        && ped_valid
+        && veh_valid
+        && distinct_entities
+}
+
+#[cfg(test)]
+mod veh_attach_tests {
+    use super::should_redirect_veh_to_head;
+
+    #[test]
+    fn falls_back_to_original_attach_when_offset_is_null() {
+        assert!(!should_redirect_veh_to_head(1, true, true, false, true, true, true));
+        assert!(!should_redirect_veh_to_head(2, true, false, true, true, true, true));
+        assert!(should_redirect_veh_to_head(1, true, true, true, true, true, true));
     }
 }
