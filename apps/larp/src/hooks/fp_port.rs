@@ -887,7 +887,6 @@ mod veh_attach_tests {
     }
 }
 
-}
 
 #[cfg(all(test, windows))]
 mod install_tests {
